@@ -47,15 +47,16 @@ def get_vector_store():
 
 def get_retriever():
     """
-    Returns optimized retriever for HealthPilot AI.
-    """
+    Returns retriever for HealthPilot AI.
 
+    FIX: Removed search_type="mmr" — MMR is NOT supported by
+    SupabaseVectorStore and causes 'SyncRPCFilterRequestBuilder
+    has no attribute params' error. Using default similarity search.
+    """
     vector_store = get_vector_store()
 
     return vector_store.as_retriever(
-        search_type="mmr",  # improves diversity of results
         search_kwargs={
-            "k": 4,        # number of final documents
-            "fetch_k": 8,  # pool size before reranking
+            "k": 4,   # return top 4 relevant chunks
         },
     )

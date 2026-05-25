@@ -1,16 +1,19 @@
 from langgraph.graph import StateGraph, END
 from app.state import AgentState
-from app.nodes import (
-    router_node,
-    safety_node,
-    clarification_node,
-    summarization_node,
-    rag_node,
+
+from app.processingnodes import (
     sql_agent_node,
+    rag_node,
     web_search_node,
     response_node,
 )
 
+from app.routingnodes import (
+    router_node,
+    safety_node,
+    clarification_node,
+    summarization_node,
+)
 
 def define_graph():
     """
@@ -85,7 +88,6 @@ FLOW:
     # =====================================================
     # SAFETY → END (emergency always stops here)
     # =====================================================
-    # Safety node sets error="emergency" — always terminate after safety reply
     workflow.add_edge("safety", END)
 
     # =====================================================

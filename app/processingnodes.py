@@ -1,14 +1,17 @@
+# processing_nodes.py
+# Handles: SQL Agent, RAG, Web Search, Response Generation
+
 import re
 import json
 
 from app.state import AgentState
 from app.tools import get_search_tool
 from app.rag import get_retriever
-from app.supabase_client import supabase, save_message, save_summary, get_message_count
+from app.supabase_client import supabase, save_message
 from langchain_groq import ChatGroq
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser, JsonOutputParser
+from langchain_core.output_parsers import StrOutputParser
 from app.config import GROQ_API_KEY
 
 llm = ChatGroq(
@@ -16,258 +19,6 @@ llm = ChatGroq(
     model_name="llama-3.3-70b-versatile",
     api_key=GROQ_API_KEY,
 )
-
-SUMMARIZE_EVERY = 4
-
-
-# =====================================================
-# ROUTER NODE
-# =====================================================
-
-def router_node(state: AgentState):
-    messages   = state.get("messages", [])
-    session_id = state.get("session_id", "default")
-    incognito  = state.get("incognito", False)
-
-    if not messages:
-        return {"intent": "general_info"}
-
-    text = messages[-1].content.lower().strip()
-
-    # ── Save user message (skip if incognito) ──
-    if not incognito:
-        save_message(session_id, "user", messages[-1].content)
-
-    count = get_message_count(session_id)
-
-    # ── EMERGENCY FIRST: must be checked before greetings/acks ──
-    # Critical: a message like "ok I'm having chest pain" must never match ack first
-    if any(x in text for x in [
-        "can't breathe", "cannot breathe", "breathing difficulty", "shortness of breath", "choking",
-        "chest pain", "heart attack", "heart failure", "palpitations", "irregular heartbeat",
-        "faint", "fainting", "unconscious", "passed out", "unresponsive", "collapsed",
-        "bleeding heavily", "heavy bleeding", "blood loss", "hemorrhage", "bleeding won't stop",
-        "stroke", "seizure", "convulsion", "paralysis", "sudden numbness", "can't speak",
-        "overdose", "poisoning", "swallowed poison", "took too many pills",
-        "head injury", "broken bone", "deep cut", "severe burn",
-        "suicide", "kill myself", "self harm", "allergic reaction", "anaphylaxis", "swelling throat",
-    ]):
-        return {"intent": "emergency", "message_count": count}
-
-    # ── GREETING: exact or prefix match only ──
-    greeting_words = ["hi", "hello", "hey", "hii", "helo", "hlo"]
-    if any(text == x or text.startswith(x + " ") for x in greeting_words) or text == "how are you":
-        reply = (
-            "👋 Hello! Main HealthPilot AI hoon — aapka personal health assistant.\n\n"
-            "Aaj main aapki kya madad kar sakta hoon? Apni problem batayein. 🩺"
-        )
-        if not incognito:
-            save_message(session_id, "assistant", reply)
-        return {
-            "intent": "greeting_done",
-            "message_count": count,
-            "messages": messages + [AIMessage(content=reply)],
-        }
-
-    # ── ACKNOWLEDGEMENT: short filler messages only ──
-    # Only trigger if the ENTIRE message is an ack — not if it contains medical words too
-    ack_phrases = [
-        "thanks", "thank you", "ok", "okay", "got it",
-        "sure", "alright", "thik hai", "shukriya",
-        "theek", "accha", "haan", "👍", "hmm", "fine",
-        "bahut acha", "perfect", "great", "awesome",
-    ]
-    if any(text == x or text == x + "!" or text == x + "." for x in ack_phrases):
-        reply = "😊 Koi baat nahi! Kuch aur poochna ho toh batao."
-        if not incognito:
-            save_message(session_id, "assistant", reply)
-        return {
-            "intent": "greeting_done",
-            "message_count": count,
-            "messages": messages + [AIMessage(content=reply)],
-        }
-
-    # ── DATA QUERY: explicit DB intent ──
-    if any(x in text for x in [
-        "doctor dhundo", "find doctor", "find medicine",
-        "price batao", "price of", "kitne ka",
-        "₹", "stock hai", "available hai",
-        "book appointment", "doctor chahiye",
-        "show medicines", "list medicines",
-        "fee kitna", "consultation fee",
-        "specialist chahiye", "specialization",
-    ]):
-        return {"intent": "data_query", "message_count": count}
-
-    # ── MEDICAL ADVICE: symptoms and health concerns ──
-    if any(x in text for x in [
-        "fever", "allergy", "pain", "cold", "cough", "headache",
-        "diabetes", "blood pressure", "stomach", "vomiting",
-        "diarrhea", "rash", "fatigue", "tired", "infection",
-        "migraine", "anxiety", "stress", "sleep", "back pain",
-        "symptom", "symptoms", "treatment", "cure", "remedy",
-    ]):
-        return {"intent": "medical_advice", "message_count": count}
-
-    return {"intent": "general_info", "message_count": count}
-
-
-# =====================================================
-# CLARIFICATION NODE
-# =====================================================
-
-def clarification_node(state: AgentState):
-    messages              = state.get("messages", [])
-    session_id            = state.get("session_id", "default")
-    incognito             = state.get("incognito", False)
-    clarification_step    = state.get("clarification_step", 0)
-    clarification_answers = state.get("clarification_answers", {}) or {}
-
-    user_input = messages[-1].content if messages else ""
-
-    # ── Step 0: Generate at most 1 question only if query is too vague ──
-    if clarification_step == 0:
-        gen_prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are HealthPilot AI.
-User described a health concern. Generate exactly 1 short, focused clarifying question.
-Only ask if the query is too vague to answer safely (e.g. just "pain" or "problem").
-If the query is already clear enough, return: {{"questions": []}}
-Return ONLY valid JSON: {{"questions": ["Q1"]}}
-No explanation outside JSON."""),
-            ("user", "{complaint}")
-        ])
-
-        chain = gen_prompt | llm | JsonOutputParser()
-
-        try:
-            result    = chain.invoke({"complaint": user_input})
-            questions = result.get("questions", [])[:1]
-        except Exception:
-            questions = ["How long have you been experiencing this, and where exactly?"]
-
-        # Query is clear — skip clarification
-        if not questions:
-            return {
-                "clarification_needed":    False,
-                "clarification_step":      0,
-                "clarification_questions": [],
-            }
-
-        reply = questions[0]
-        if not incognito:
-            save_message(session_id, "assistant", reply)
-
-        return {
-            "messages":                messages + [AIMessage(content=reply)],
-            "clarification_needed":    True,
-            "clarification_questions": questions,
-            "clarification_step":      1,
-            "clarification_answers":   {},
-        }
-
-    # ── Step 1: User answered — proceed to RAG ──
-    elif clarification_step == 1:
-        clarification_answers["q1"] = user_input
-        return {
-            "clarification_needed":  False,
-            "clarification_step":    0,
-            "clarification_answers": clarification_answers,
-        }
-
-    return {"clarification_needed": False, "clarification_step": 0}
-
-
-# =====================================================
-# SUMMARIZATION NODE
-# =====================================================
-
-def summarization_node(state: AgentState):
-    session_id = state.get("session_id", "default")
-
-    message_count    = get_message_count(session_id)
-    existing_summary = state.get("conversation_summary", "") or ""
-    messages         = state.get("messages", [])
-
-    # Need at least 4 messages before summarizing
-    if message_count < SUMMARIZE_EVERY:
-        print(f"[Summarizer] Skipping — not enough messages: {message_count}")
-        return {}
-
-    should_summarize = (
-        message_count % SUMMARIZE_EVERY == 0
-        or (not existing_summary and message_count >= SUMMARIZE_EVERY)
-    )
-
-    if not should_summarize:
-        print(f"[Summarizer] Skipping — message count: {message_count}")
-        return {}
-
-    print(f"[Summarizer] Generating summary at message count: {message_count}")
-
-    recent_msgs = messages[-SUMMARIZE_EVERY:] if messages else []
-    recent_text = "\n".join([
-        f"{m.type.upper()}: {m.content}"
-        for m in recent_msgs
-    ])
-
-    if not recent_text.strip():
-        print("[Summarizer] Skipping — no valid recent text")
-        return {}
-
-    full_prompt = f"""You are a medical chat summarizer.
-Summarize the conversation below into 3-5 concise bullet points.
-Focus on: user symptoms, advice given, medicines or doctors mentioned.
-If a previous summary exists, merge with new info — do not repeat.
-
-Previous Summary:
-{existing_summary if existing_summary else "None"}
-
-Recent Conversation:
-{recent_text}
-
-Return ONLY the updated bullet-point summary. No preamble. No extra text."""
-
-    try:
-        new_summary = llm.invoke(full_prompt).content.strip()
-        print(f"\n[SUMMARY GENERATED]\n{new_summary}\n")
-    except Exception as e:
-        print(f"[Summarizer] Error: {e}")
-        return {}
-
-    if not new_summary:
-        print("[Summarizer] Empty summary — skipping save")
-        return {}
-
-    save_summary(session_id, new_summary, message_count)
-    return {"conversation_summary": new_summary}
-
-
-# =====================================================
-# SAFETY NODE
-# =====================================================
-
-def safety_node(state: AgentState):
-    session_id = state.get("session_id", "default")
-    incognito  = state.get("incognito", False)
-    intent     = state.get("intent")
-
-    if intent == "emergency":
-        reply = (
-            "🚨 Emergency Detected!\n\n"
-            "Please seek immediate medical help or contact:\n"
-            "- Nearest emergency room\n"
-            "- Emergency services: 112 (India) / 911 (US)\n"
-            "- Ambulance: 108 (India)\n\n"
-            "Do not wait — go now or call for help immediately."
-        )
-        if not incognito:
-            save_message(session_id, "assistant", reply)
-        return {
-            "messages": state.get("messages", []) + [AIMessage(content=reply)],
-            "error": "emergency",
-        }
-
-    return {}
 
 
 # =====================================================
@@ -435,12 +186,13 @@ def web_search_node(state: AgentState):
         return {}
 
     query = messages[-1].content
+    print(f"\n[WEB SEARCH] Query: {query}")
 
     try:
         tool    = get_search_tool()
         raw     = tool.invoke(query)
 
-        # Tavily can return a list of dicts or a single dict with "results" key
+        # Tavily returns dict with 'results' key
         if isinstance(raw, dict):
             results = raw.get("results", [])
         elif isinstance(raw, list):
@@ -448,10 +200,10 @@ def web_search_node(state: AgentState):
         else:
             results = []
 
-        results = results[:5]
+        results = results[:3]
 
         formatted = "\n".join([
-            f"- {r.get('content', r.get('snippet', ''))} ({r.get('url', '')})"
+            f"- {r.get('content', r.get('snippet', ''))} (Source: {r.get('url', '')})"
             for r in results
             if isinstance(r, dict)
         ])
@@ -459,7 +211,11 @@ def web_search_node(state: AgentState):
         if not formatted:
             formatted = "No relevant web results found."
 
+        print(f"[WEB SEARCH] Results found: {len(results)}")
+        print(f"[WEB SEARCH] Preview: {formatted[:200]}")
+
     except Exception as e:
+        print(f"[WEB SEARCH] Error: {e}")
         formatted = f"Web search error: {str(e)}"
 
     return {"web_search_result": formatted}
